@@ -1390,6 +1390,19 @@ if CommandLine.arguments.count > 1 {
         }
         check("異常防護：ObjCExceptionCatcher 底層崩潰攔截 (安全吸收 CoreAudio/AVAudioEngine 異常)", passed: exceptionSafeOk, detail: exceptionDetail)
 
+        // --- 19. AFMAssist 思考標籤剝離與後設說明過濾 ---
+        let openThink = "<" + "think" + ">"
+        let closeThink = "</" + "think" + ">"
+        let think1 = AFMAssistClient.cleanCorrectedSentence(openThink + "思考中" + closeThink + "換成", original: "換成") == "換成"
+        let think2 = AFMAssistClient.cleanCorrectedSentence("思考" + closeThink + "思脈注音", original: "思脈注音") == "思脈注音"
+        let think3 = AFMAssistClient.cleanCorrectedSentence("思脈注音" + openThink + "未閉合", original: "思脈注音") == "思脈注音"
+        let meta1 = AFMAssistClient.cleanCorrectedSentence("換成\n\n「換成」是正確的用詞，無需校正", original: "換成") == "換成"
+        let meta2 = AFMAssistClient.cleanCorrectedSentence("原句「換成」本身是正確詞語，無需校正。\n\n換成", original: "換成") == "換成"
+        let meta3 = AFMAssistClient.cleanCorrectedSentence("原句「然後就發現」完全正確，無需校正。\n\n校正後：然後就發現", original: "然後就發現") == "然後就發現"
+        let meta4 = AFMAssistClient.cleanCorrectedSentence("「換成」完全正確，無需校正。", original: "換成") == "換成"
+        let typeless1 = AFMAssistClient.cleanTypelessOutput(openThink + "想一下" + closeThink + "這是測試。\n第二行。") == "這是測試。\n第二行。"
+        check("清洗防護：AFMAssist 思考標籤剝離與 Qwen4 多行後設說明過濾", passed: think1 && think2 && think3 && meta1 && meta2 && meta3 && meta4 && typeless1)
+
         print("==================================================")
         if allPassed {
             print("🎉 全部品質檢查項目通過！(All Quality Checks PASSED)")

@@ -328,8 +328,31 @@ internal struct AFMAssistClient: Sendable {
         }
     }
 
-    private static func cleanCorrectedSentence(_ raw: String, original: String) -> String {
-        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    internal static func stripThinkingArtifacts(_ raw: String) -> String {
+        let openThink = "<" + "think" + ">"
+        let closeThink = "</" + "think" + ">"
+
+        var t = raw
+        while let openRange = t.range(of: openThink, options: .caseInsensitive),
+              let closeRange = t.range(of: closeThink, options: .caseInsensitive, range: openRange.upperBound..<t.endIndex) {
+            t = t.replacingCharacters(in: openRange.lowerBound..<closeRange.upperBound, with: "")
+        }
+
+        // Drop everything up to and including an unmatched closing tag.
+        if let unmatchedClose = t.range(of: closeThink, options: .caseInsensitive) {
+            t = String(t[unmatchedClose.upperBound...])
+        }
+
+        // Drop everything from an unclosed opening tag to the end.
+        if let unclosedOpen = t.range(of: openThink, options: .caseInsensitive) {
+            t = String(t[t.startIndex..<unclosedOpen.lowerBound])
+        }
+
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    internal static func cleanCorrectedSentence(_ raw: String, original: String) -> String {
+        var t = stripThinkingArtifacts(raw)
         if t.hasPrefix("```") && t.hasSuffix("```") {
             t = t.trimmingCharacters(in: CharacterSet(charactersIn: "`")).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -337,6 +360,7 @@ internal struct AFMAssistClient: Sendable {
             "【當前句】：", "【當前句】:", "當前句：", "當前句:",
             "【校正】：", "【校正】:", "校正：", "校正:",
             "【修正】：", "【修正】:", "修正：", "修正:",
+            "校正後：", "校正後:", "修正後：", "修正後:",
             "結果：", "原句：",
             "Prompt：", "Prompt:", "最佳化 Prompt：", "最佳化Prompt：", "優化 Prompt：", "優化Prompt："
         ] {
@@ -353,6 +377,43 @@ internal struct AFMAssistClient: Sendable {
         if (t.hasPrefix("「") && t.hasSuffix("」")) || (t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("“") && t.hasSuffix("”")) {
             t = String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
+
+        let metaPhrases = [
+            "無需校正", "無須校正", "不需校正", "不需要校正",
+            "無需修改", "不需要修改", "完全正確", "是正確的用詞",
+            "本身是正確", "沒有錯字", "無錯字"
+        ]
+
+        if !original.contains("\n"), t.contains("\n") {
+            let filtered = t
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .filter { line in !metaPhrases.contains { line.contains($0) } }
+            guard let firstLine = filtered.first else {
+                return original
+            }
+            var candidate = firstLine
+            for prefix in [
+                "【當前句】：", "【當前句】:", "當前句：", "當前句:",
+                "【校正】：", "【校正】:", "校正：", "校正:",
+                "【修正】：", "【修正】:", "修正：", "修正:",
+                "校正後：", "校正後:", "修正後：", "修正後:",
+                "結果：", "原句：",
+                "Prompt：", "Prompt:", "最佳化 Prompt：", "最佳化Prompt：", "優化 Prompt：", "優化Prompt："
+            ] {
+                if candidate.hasPrefix(prefix) {
+                    candidate = String(candidate.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            if (candidate.hasPrefix("「") && candidate.hasSuffix("」")) || (candidate.hasPrefix("\"") && candidate.hasSuffix("\"")) || (candidate.hasPrefix("“") && candidate.hasSuffix("”")) {
+                candidate = String(candidate.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            t = candidate
+        } else if !t.contains("\n"), t.isEmpty || (metaPhrases.contains { t.contains($0) } && !metaPhrases.contains { original.contains($0) }) {
+            return original
+        }
+
         let punctuationSet: Set<Character> = ["，", "。", "！", "？", "；", "：", "、", ",", ".", "!", "?", ";", ":"]
         let origStartsWithPunct = original.first.map { punctuationSet.contains($0) } ?? false
         let origEndsWithPunct = original.last.map { punctuationSet.contains($0) } ?? false
@@ -415,6 +476,11 @@ internal struct AFMAssistClient: Sendable {
 
         rules.append("- 特別專有名詞：本輸入法名稱為「思脈注音」（亦稱「思脈」，讀音為 ㄙ ㄇㄞˋ ㄓㄨˋ ㄧㄣ），若使用者輸入同音或近音字（如「斯麥注音」、「私脈」等）時，應優先校正為「思脈注音」或「思脈」。")
         rules.append("- 僅修正錯誤，正確文字保持原樣。")
+        rules.append("- 嚴禁輸出「無需校正」、「無須校正」、「不需校正」、「完全正確」、「是正確的用詞」等任何評註、確認或說明性文字；若原句已完全正確，請原樣輸出原句本身。")
+        rules.append("- 嚴禁輸出任何思考過程、分析、推理或 thinking 標籤；僅輸出校正後的最終句子。")
+        if !sentence.contains("\n") {
+            rules.append("- 原句為單行文字，輸出亦必須為單行，嚴禁包含任何換行符號。")
+        }
         rules.append("- 直接輸出校正後的整句結果，不要添加任何引號、拼音或多餘解釋。")
 
         let rulesText = rules.joined(separator: "\n")
@@ -531,6 +597,8 @@ internal struct AFMAssistClient: Sendable {
             2. 【嚴格同音/近音替換】：使用者錯字皆來自注音輸入法選字偏差，替換字必須為同音字（同聲母韻母聲調）或近音字。嚴禁任意改換讀音無關的字詞。
             3. 【只輸出當前句】：絕對不可輸出【前文脈絡】中的內容，僅輸出校正後的【當前句】。
             4. 【格式規範】：直接輸出校正後的語句，嚴禁添加任何引號、前綴、說明或客套話。
+            5. 【禁止評註】：嚴禁輸出「無需校正」、「無須校正」、「不需校正」、「完全正確」、「是正確的用詞」等評註或說明文字；若【當前句】已完全正確，請原樣輸出【當前句】。
+            6. 【禁止思考與換行】：嚴禁輸出任何思考過程、分析、推理或 thinking 標籤；若【當前句】本身無換行，輸出亦必須為單行，嚴禁換行。
             """
 
             let userPrompt: String
@@ -576,6 +644,11 @@ internal struct AFMAssistClient: Sendable {
 
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
             let cleaned = Self.cleanCorrectedSentence(rawReply, original: sentence)
+            if !sentence.contains("\n"),
+               cleaned.contains("\n") || cleaned.count > max(sentence.count * 2 + 8, sentence.count + 24) {
+                AFMDevLogger.shared.log("DEEP-CONTEXT (\(tag)) REJECTED in \(elapsed)ms [\(endpoint)]: multiline or overlong reply '\(cleaned)'")
+                return nil
+            }
             AFMDevLogger.shared.log("DEEP-CONTEXT (\(tag)) REPLY in \(elapsed)ms: '\(cleaned)'")
             return cleaned
         } catch {
@@ -766,8 +839,8 @@ internal struct AFMAssistClient: Sendable {
         }
     }
 
-    private static func cleanTypelessOutput(_ raw: String) -> String {
-        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    internal static func cleanTypelessOutput(_ raw: String) -> String {
+        var t = stripThinkingArtifacts(raw)
         if t.hasPrefix("```") && t.hasSuffix("```") {
             t = t.trimmingCharacters(in: CharacterSet(charactersIn: "`")).trimmingCharacters(in: .whitespacesAndNewlines)
         }

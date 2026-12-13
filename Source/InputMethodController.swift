@@ -293,8 +293,8 @@ extension CandidateController {
 }
 
 struct SmaiVersion {
-    static let current = "1.4.4"
-    static let build = "20261028"
+    static let current = "1.4.5"
+    static let build = "20261213"
     static var displayString: String {
         return "v\(current) (Build \(build))"
     }
