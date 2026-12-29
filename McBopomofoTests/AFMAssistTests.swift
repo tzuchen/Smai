@@ -31,6 +31,18 @@ import Testing
 @Suite("Native AFM Assist", .serialized)
 struct AFMAssistTests {
 
+    @Test("cleanCorrectedSentence and cleanTypelessOutput strip labels and fences")
+    func testCleanCorrectedSentenceAndCleanTypelessOutput() {
+        #expect(AFMAssistClient.cleanCorrectedSentence("```text\n你好，世界。\n```", original: "你好，士界。") == "你好，世界。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("```TXT\n你好，世界。\n```", original: "你好，世界。") == "你好，世界。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("```plaintext\r\n你好，世界。\r\n```", original: "你好，世界。") == "你好，世界。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("```\n你好，世界。\n```", original: "你好，世界。") == "你好，世界。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("你好，世界。", original: "你好，世界。") == "你好，世界。")
+        #expect(AFMAssistClient.cleanTypelessOutput("```text\n第一段。\n\n第二段。\n```") == "第一段。\n\n第二段。")
+        #expect(AFMAssistClient.cleanTypelessOutput("```TXT\n你好，世界。\n```") == "你好，世界。")
+        #expect(AFMAssistClient.cleanTypelessOutput("```plaintext\n未完成") == "```plaintext\n未完成")
+    }
+
     // MARK: - selectedIndex tests
 
     @Test("selectedIndex accepts valid id with whitespace")
@@ -334,6 +346,16 @@ struct AFMAssistTests {
         #expect(result == nil)
     }
 
+    @Test("cleanCorrectedSentence strips model labels but preserves original prefixes")
+    func testCleanCorrectedSentence() {
+        #expect(AFMAssistClient.cleanCorrectedSentence("請執行校正：思脈注音。", original: "請執行校正：斯麥注音。") == "請執行校正：思脈注音。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("請閱讀【當前句】：思脈注音。", original: "請閱讀【當前句】：斯麥注音。") == "請閱讀【當前句】：思脈注音。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("校正：請執行校正：思脈注音。", original: "請執行校正：斯麥注音。") == "請執行校正：思脈注音。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("【當前句】：請閱讀【當前句】：思脈注音。", original: "請閱讀【當前句】：斯麥注音。") == "請閱讀【當前句】：思脈注音。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("前綴\n校正：思脈注音。", original: "斯麥注音。") == "思脈注音。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("前綴\n【當前句】：思脈注音。", original: "斯麥注音。") == "思脈注音。")
+    }
+
     // MARK: - Preferences AFM Assist test
 
     @Test("afmAssistEnabled defaults to false")
@@ -346,5 +368,68 @@ struct AFMAssistTests {
         #expect(Preferences.afmAssistEnabled == false)
 
         keys.forEach { UserDefaults.standard.set(snapshot[$0], forKey: $0) }
+    }
+
+    @Test("cleanCorrectedSentence meta-phrase regression")
+    func testCleanCorrectedSentenceMetaPhraseRegression() {
+        #expect(AFMAssistClient.cleanCorrectedSentence("這段無需修改，思脈注音即可。\n說明：無需修改其他字詞。", original: "這段無需修改，斯麥注音即可。") == "這段無需修改，思脈注音即可。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("「這段無需修改，思脈注音即可。」\n說明：無需修改其他字詞。", original: "這段無需修改，斯麥注音即可。") == "這段無需修改，思脈注音即可。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("無需修改\n這段無需修改，思脈注音即可。", original: "這段無需修改，斯麥注音即可。") == "這段無需修改，思脈注音即可。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("原句「換成」本身是正確詞語，無需校正。\n\n換成", original: "換成") == "換成")
+        #expect(AFMAssistClient.cleanCorrectedSentence("「換成」完全正確，無需校正。", original: "換成") == "換成")
+        #expect(AFMAssistClient.cleanCorrectedSentence("思脈注音\n說明：是正確的用詞", original: "斯麥注音") == "思脈注音")
+    }
+
+    @Test("combined cleaner regressions")
+    func testCombinedCleanerRegressions() {
+        #expect(AFMAssistClient.cleanCorrectedSentence("```text\n請執行校正：思脈注音。\n```", original: "請執行校正：斯麥注音。") == "請執行校正：思脈注音。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("```text\n這段無需修改，思脈注音即可。\n說明：無需修改其他字詞。\n```", original: "這段無需修改，斯麥注音即可。") == "這段無需修改，思脈注音即可。")
+        #expect(AFMAssistClient.cleanCorrectedSentence("```text\n請執行校正：這段無需修改，思脈注音即可。\n說明：無需修改其他字詞。\n```", original: "請執行校正：這段無需修改，斯麥注音即可。") == "請執行校正：這段無需修改，思脈注音即可。")
+        #expect(AFMAssistClient.cleanTypelessOutput("```text\n第一段。\n\n第二段。\n```") == "第一段。\n\n第二段。")
+    }
+
+    @Test("Ordinary Enter and explicit AI trigger routing")
+    func testSeamlessEnterRouting() {
+        let cases: [(String, Bool, Bool, Bool)] = [
+            ("你好世界", true, true, false),
+            ("Hello world", true, true, false),
+            ("你好，世界。", true, true, false),
+            ("Hello, world!", true, true, false),
+            ("你好>>世界", true, true, false),
+            ("你好..世界", true, true, false),
+            (">>", true, true, false),
+            ("。。", true, true, false),
+            (">>你好", true, true, true),
+            ("你好>>", true, true, true),
+            ("》》你好", true, true, true),
+            ("你好》》", true, true, true),
+            ("。。你好", true, true, true),
+            ("你好。。", true, true, true),
+            ("..Hello", true, true, true),
+            ("Hello..", true, true, true),
+            ("$$Hello", true, true, true),
+            ("Hello$$", true, true, true),
+            (">>你好", false, true, false),
+            ("你好??", true, false, false),
+            ("你好??", true, true, true),
+            ("你好？？", true, true, true),
+            (">>a", true, true, true),
+            (">> ", true, true, false),
+            ("   ", true, true, false),
+            ("??", true, true, false),
+            ("??a", true, true, true),
+            (">>你好??", false, true, true),
+            ("$$", true, true, false),
+            ("..", true, true, false),
+        ]
+        var passed = 0
+        for (text, promptEnabled, clozeEnabled, expected) in cases {
+            let actual = AFMTriggerPolicy.requiresExplicitAIOnEnter(for: text, promptOptimizerEnabled: promptEnabled, clozeEnabled: clozeEnabled)
+            #expect(actual == expected, "Failed: \(text) prompt=\(promptEnabled) cloze=\(clozeEnabled) expected=\(expected) actual=\(actual)")
+            passed += 1
+        }
+        #expect(AFMTriggerPolicy.delayNanoseconds(for: "你好") == 350_000_000)
+        #expect(AFMTriggerPolicy.delayNanoseconds(for: "你好>>") == 0)
+        #expect(AFMTriggerPolicy.delayNanoseconds(for: ">>你好") == 600_000_000)
     }
 }

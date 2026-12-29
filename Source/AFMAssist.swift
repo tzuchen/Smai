@@ -113,22 +113,58 @@ internal final class AFMRequestGate {
 
 internal actor AFMRequestCoordinator {
     static let shared = AFMRequestCoordinator()
-    private var inFlight: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    private var cancelInFlight: (@Sendable () -> Void)?
+    private var drainInFlight: (@Sendable () async -> Void)?
 
     func run<T: Sendable>(_ operation: @escaping @Sendable () async -> T?) async -> T? {
-        inFlight?.cancel()
-
         if Task.isCancelled {
             AFMAssistDiagnostics.shared.record(.cancelled)
             return nil
         }
 
-        let task = Task { await operation() }
-        inFlight = Task { _ = await task.value }
-        let result = await task.value
-        inFlight = nil
+        generation &+= 1
+        let myGeneration = generation
 
+        let previousCancel = cancelInFlight
+        let previousDrain = drainInFlight
+        // Keep the previous drain visible until the latest owner has drained it.
+        previousCancel?()
+        if let previousDrain {
+            await previousDrain()
+        }
+
+        if myGeneration != generation || Task.isCancelled {
+            if Task.isCancelled {
+                AFMAssistDiagnostics.shared.record(.cancelled)
+            }
+            return nil
+        }
+
+        let task = Task<T?, Never> { await operation() }
+        cancelInFlight = { task.cancel() }
+        drainInFlight = { _ = await task.value }
+
+        let result: T?
         if Task.isCancelled {
+            task.cancel()
+            result = await task.value
+        } else {
+            result = await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        }
+
+        if myGeneration != generation {
+            return nil
+        }
+
+        cancelInFlight = nil
+        drainInFlight = nil
+
+        if Task.isCancelled || task.isCancelled {
             AFMAssistDiagnostics.shared.record(.cancelled)
             return nil
         }
@@ -351,8 +387,25 @@ internal struct AFMAssistClient: Sendable {
         return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    internal static func unwrapPlainTextFence(_ raw: String) -> String {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        guard lines.count >= 2, let openingLine = lines.first, let closingLine = lines.last else { return raw }
+        let opening = openingLine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard opening == "```text" || opening == "```txt" || opening == "```plaintext" else {
+            return raw
+        }
+        guard closingLine.trimmingCharacters(in: .whitespacesAndNewlines) == "```" else {
+            return raw
+        }
+        guard !lines.dropFirst().dropLast().contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "```" }) else {
+            return raw
+        }
+        return lines.dropFirst().dropLast().joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     internal static func cleanCorrectedSentence(_ raw: String, original: String) -> String {
-        var t = stripThinkingArtifacts(raw)
+        var t = unwrapPlainTextFence(stripThinkingArtifacts(raw))
         if t.hasPrefix("```") && t.hasSuffix("```") {
             t = t.trimmingCharacters(in: CharacterSet(charactersIn: "`")).trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -368,10 +421,10 @@ internal struct AFMAssistClient: Sendable {
                 t = String(t.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        if let lastMarker = t.range(of: "【當前句】：", options: .backwards) {
+        if !original.contains("【當前句】："), let lastMarker = t.range(of: "【當前句】：", options: .backwards) {
             t = String(t[lastMarker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let lastMarker = t.range(of: "校正：", options: .backwards) {
+        if !original.contains("校正："), let lastMarker = t.range(of: "校正：", options: .backwards) {
             t = String(t[lastMarker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if (t.hasPrefix("「") && t.hasSuffix("」")) || (t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("“") && t.hasSuffix("”")) {
@@ -389,7 +442,16 @@ internal struct AFMAssistClient: Sendable {
                 .components(separatedBy: "\n")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
-                .filter { line in !metaPhrases.contains { line.contains($0) } }
+                .filter { line in
+                    let matched = metaPhrases.filter { line.contains($0) }
+                    if matched.isEmpty { return true }
+                    guard matched.allSatisfy({ original.contains($0) }) else { return false }
+                    var stripped = line
+                    if (stripped.hasPrefix("「") && stripped.hasSuffix("」")) || (stripped.hasPrefix("\"") && stripped.hasSuffix("\"")) || (stripped.hasPrefix("“") && stripped.hasSuffix("”")) {
+                        stripped = String(stripped.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return stripped.count == original.count
+                }
             guard let firstLine = filtered.first else {
                 return original
             }
@@ -503,6 +565,7 @@ internal struct AFMAssistClient: Sendable {
                 AFMEndpointResolver.shared.markQwenSuccess(url: endpoint)
                 return result
             } else {
+                if Task.isCancelled { return nil }
                 AFMEndpointResolver.shared.markQwenFailure(url: endpoint)
             }
         }
@@ -541,6 +604,7 @@ internal struct AFMAssistClient: Sendable {
                 AFMEndpointResolver.shared.markQwenSuccess(url: endpoint)
                 return result
             } else {
+                if Task.isCancelled { return nil }
                 AFMEndpointResolver.shared.markQwenFailure(url: endpoint)
             }
         }
@@ -684,6 +748,7 @@ internal struct AFMAssistClient: Sendable {
                 AFMEndpointResolver.shared.markQwenSuccess(url: endpoint)
                 return result
             } else {
+                if Task.isCancelled { return nil }
                 AFMEndpointResolver.shared.markQwenFailure(url: endpoint)
             }
         }
@@ -840,7 +905,7 @@ internal struct AFMAssistClient: Sendable {
     }
 
     internal static func cleanTypelessOutput(_ raw: String) -> String {
-        var t = stripThinkingArtifacts(raw)
+        var t = unwrapPlainTextFence(stripThinkingArtifacts(raw))
         if t.hasPrefix("```") && t.hasSuffix("```") {
             t = t.trimmingCharacters(in: CharacterSet(charactersIn: "`")).trimmingCharacters(in: .whitespacesAndNewlines)
         }

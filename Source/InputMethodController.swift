@@ -41,6 +41,26 @@ extension Bool {
 private let kMinKeyLabelSize: CGFloat = 10
 
 struct AFMTriggerPolicy {
+    static func requiresExplicitAIOnEnter(for text: String, promptOptimizerEnabled: Bool, clozeEnabled: Bool) -> Bool {
+        var hasEnabledMarker = false
+        var clean = text
+        if promptOptimizerEnabled {
+            for trig in [">>", "》》", "。。", "..", "$$"] where text.hasPrefix(trig) || text.hasSuffix(trig) {
+                hasEnabledMarker = true
+                clean = clean.replacingOccurrences(of: trig, with: "")
+            }
+        }
+        if clozeEnabled {
+            for marker in ["??", "？？"] where text.contains(marker) {
+                hasEnabledMarker = true
+                clean = clean.replacingOccurrences(of: marker, with: "")
+            }
+        }
+        guard hasEnabledMarker else { return false }
+        let meaningful = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        return meaningful.contains { $0.isLetter || $0.isNumber }
+    }
+
     static func delayNanoseconds(for text: String) -> UInt64 {
         let isPromptOpt = text.hasPrefix(">>") || text.hasPrefix("》》") || text.hasPrefix("。。") || text.hasPrefix("..") || text.hasPrefix("$$")
             || text.hasSuffix(">>") || text.hasSuffix("》》") || text.hasSuffix("。。") || text.hasSuffix("..") || text.hasSuffix("$$")
@@ -293,8 +313,8 @@ extension CandidateController {
 }
 
 struct SmaiVersion {
-    static let current = "1.4.5"
-    static let build = "20261213"
+    static let current = "1.4.6"
+    static let build = "20261229"
     static var displayString: String {
         return "v\(current) (Build \(build))"
     }
@@ -317,6 +337,7 @@ class McBopomofoInputMethodController: IMKInputController {
     private var isEnterCommitPending: Bool = false
     private var lastSentenceEndDownTimestamp: TimeInterval = 0
     private var lastSentenceEndDownBuffer: String = ""
+    private var manualCandidateInteraction: Bool = false
 
 
     private let afmDiagnosticsMarkerPath = "/Users/Shared/Smai-diagnostics.enabled"
@@ -556,6 +577,7 @@ class McBopomofoInputMethodController: IMKInputController {
             withKeyboardNamed: Preferences.basisKeyboardLayout)
         // reset the state
         currentClient = client
+        manualCandidateInteraction = false
 
         keyHandler.clear()
         keyHandler.syncWithPreferences()
@@ -1552,6 +1574,12 @@ extension McBopomofoInputMethodController {
         let previous = state
         state = newState
 
+        if newState is InputState.ChoosingCandidate {
+            manualCandidateInteraction = true
+        } else if !(newState is InputState.NotEmpty) {
+            manualCandidateInteraction = false
+        }
+
         switch newState {
         case let newState as InputState.Deactivated:
             handle(state: newState, previous: previous, client: client)
@@ -1604,6 +1632,9 @@ extension McBopomofoInputMethodController {
         afmTask = nil
         isEnterCommitPending = false
         afmRequestGate.invalidate()
+        if let current = state as? InputState.Inputting {
+            current.afmPendingRange = NSMakeRange(NSNotFound, 0)
+        }
     }
 
     private func findChangedRange(old: NSString, new: NSString) -> NSRange {
@@ -1780,14 +1811,17 @@ extension McBopomofoInputMethodController {
             return false
         }
 
+        guard AFMTriggerPolicy.requiresExplicitAIOnEnter(for: sentence, promptOptimizerEnabled: Preferences.afmPromptOptimizerEnabled, clozeEnabled: Preferences.afmClozeFillingEnabled) else {
+            cancelAFMRequest()
+            return false
+        }
+
+        cancelAFMRequest()
         isEnterCommitPending = true
         let token = afmRequestGate.token()
         let afmClient = self.afmClient
 
         AFMDevLogger.shared.log("ENTER COMMITTING WITH AFM: sentence='\(sentence)', afmTaskActive=\(afmTask != nil)")
-
-        // Cancel previous background task to take over the gate
-        afmTask?.cancel()
 
         // Visual indicator that sentence is finalizing
         let markLen = (sentence as NSString).length
@@ -1819,8 +1853,11 @@ extension McBopomofoInputMethodController {
                 return nil
             }
 
-            guard self.afmRequestGate.isCurrent(token),
-                  self.state === inputting
+            guard !Task.isCancelled,
+                  Preferences.afmAssistEnabled,
+                  self.afmRequestGate.isCurrent(token),
+                  self.state === inputting,
+                  (self.currentClient as AnyObject?) === (textClient as AnyObject)
             else {
                 return
             }
@@ -1917,17 +1954,11 @@ extension McBopomofoInputMethodController {
             )
 
             guard !Task.isCancelled,
+                  Preferences.afmAssistEnabled,
                   self.afmRequestGate.isCurrent(token),
-                  self.state === inputting
+                  self.state === inputting,
+                  (self.currentClient as AnyObject?) === (textClient as AnyObject)
             else {
-                if self.state === inputting {
-                    inputting.afmPendingRange = NSMakeRange(NSNotFound, 0)
-                    textClient.setMarkedText(
-                        inputting.attributedString,
-                        selectionRange: NSMakeRange(Int(inputting.cursorIndex), 0),
-                        replacementRange: NSMakeRange(NSNotFound, NSNotFound)
-                    )
-                }
                 AFMDevLogger.shared.log("DEEP-CONTEXT STALE or CANCELLED token=\(token)")
                 return
             }
@@ -2015,6 +2046,14 @@ extension McBopomofoInputMethodController {
         }
 
         var sentence = inputting.composingBuffer
+        if manualCandidateInteraction
+            && !AFMTriggerPolicy.requiresExplicitAIOnEnter(
+                for: sentence,
+                promptOptimizerEnabled: Preferences.afmPromptOptimizerEnabled,
+                clozeEnabled: Preferences.afmClozeFillingEnabled
+            ) {
+            return
+        }
         let sentenceLen = (sentence as NSString).length
         guard sentenceLen >= 2 else {
             return
@@ -2146,15 +2185,18 @@ extension McBopomofoInputMethodController {
                 return
             }
 
-            // Visual feedback: While AFM is running, turn the entire composing buffer Indigo!
-            let markLen = (capturedInputting.composingBuffer as NSString).length
-            capturedInputting.afmPendingRange = NSRange(location: 0, length: markLen)
-            capturedClient.setMarkedText(
-                capturedInputting.attributedString,
-                selectionRange: NSMakeRange(Int(capturedInputting.cursorIndex), 0),
-                replacementRange: NSMakeRange(NSNotFound, NSNotFound)
-            )
-            AFMDevLogger.shared.log("AFM IN FLIGHT (COLOR CHANGED to INDIGO) sentence='\(sentence)'")
+            let isExplicitMarkerRequest = AFMTriggerPolicy.requiresExplicitAIOnEnter(for: sentence, promptOptimizerEnabled: Preferences.afmPromptOptimizerEnabled, clozeEnabled: Preferences.afmClozeFillingEnabled)
+            if isExplicitMarkerRequest {
+                // Visual feedback: While AFM is running, turn the entire composing buffer Indigo!
+                let markLen = (capturedInputting.composingBuffer as NSString).length
+                capturedInputting.afmPendingRange = NSRange(location: 0, length: markLen)
+                capturedClient.setMarkedText(
+                    capturedInputting.attributedString,
+                    selectionRange: NSMakeRange(Int(capturedInputting.cursorIndex), 0),
+                    replacementRange: NSMakeRange(NSNotFound, NSNotFound)
+                )
+                AFMDevLogger.shared.log("AFM IN FLIGHT (COLOR CHANGED to INDIGO) sentence='\(sentence)'")
+            }
 
             let isTerminal = Self.isTerminalApp(capturedClient)
             let isAiCli = isTerminal ? Self.isAiCliInForeground() : false
@@ -2168,14 +2210,6 @@ extension McBopomofoInputMethodController {
                   self.state === capturedInputting,
                   (self.currentClient as AnyObject?) === (capturedClient as AnyObject)
             else {
-                if self?.state === capturedInputting {
-                    capturedInputting.afmPendingRange = NSMakeRange(NSNotFound, 0)
-                    capturedClient.setMarkedText(
-                        capturedInputting.attributedString,
-                        selectionRange: NSMakeRange(Int(capturedInputting.cursorIndex), 0),
-                        replacementRange: NSMakeRange(NSNotFound, NSNotFound)
-                    )
-                }
                 AFMAssistDiagnostics.shared.record(.stale)
                 AFMDevLogger.shared.log("AFM STALE or CANCELLED token=\(token)")
                 return
@@ -2188,11 +2222,13 @@ extension McBopomofoInputMethodController {
                   correctedSentence != sentence
             else {
                 // No correction made or unchanged
-                capturedClient.setMarkedText(
-                    capturedInputting.attributedString,
-                    selectionRange: NSMakeRange(Int(capturedInputting.cursorIndex), 0),
-                    replacementRange: NSMakeRange(NSNotFound, NSNotFound)
-                )
+                if isExplicitMarkerRequest {
+                    capturedClient.setMarkedText(
+                        capturedInputting.attributedString,
+                        selectionRange: NSMakeRange(Int(capturedInputting.cursorIndex), 0),
+                        replacementRange: NSMakeRange(NSNotFound, NSNotFound)
+                    )
+                }
                 AFMAssistDiagnostics.shared.record(.unchanged_or_rejected)
                 AFMDevLogger.shared.log("AFM WHOLE-SENTENCE UNCHANGED: '\(sentence)'")
                 return
