@@ -512,74 +512,99 @@ internal struct AFMAssistClient: Sendable {
         allowsLengthChange = clozeEnabled || fluencyEnabled
 
         if clozeEnabled {
-            rules.append("- 原句中的「??」或「？？」（雙問號）代表填空標記，請依上下文語意填入最合適道地的繁體中文詞彙（填入字數不限），替換掉問號。")
+            rules.append("- 將 ?? 或 ？？ 填入合適詞彙，字數不限。")
         } else if hasClozeMarker {
-            rules.append("- 原句中的「??」或「？？」符號必須嚴格保留原樣，切勿填空或替換。")
+            rules.append("- 保留 ?? 或 ？？，不填空。")
         }
 
         if punctEnabled {
-            rules.append("- 修正不恰當的標點符號（如句末語氣、全形規範）。")
+            rules.append("- 修正錯誤標點。")
         } else {
-            rules.append("- 原句中所有標點符號必須嚴格保持原樣，絕對不得更換或刪改標點符號。")
+            rules.append("- 保留原標點。")
         }
 
         if nearPhoneticEnabled {
-            rules.append("- 【嚴格同音/近音優先】：使用者的錯字是來自注音輸入法的選字錯誤。替換的字必須優先挑選「完全同音字」（同聲母、同韻母、同聲調）或極相近之近音字（如ㄣ/ㄥ、ㄓ/ㄗ、ㄕ/ㄙ或聲調差異）。絕對嚴禁擅自換成讀音完全無關的字（例如不得將「元」改成「大」）。")
-            rules.append("- 【語意合適】：在同音/近音候選字中，挑選在該語境下最合理、最符合常理的字（例如「地球有多元」中，「元」為「圓」的同音誤選，應校正為「地球有多圓」）。")
+            rules.append("- 依語境修正同音或近音選字錯誤（允許聲調差異、ㄣ/ㄥ、ㄓ/ㄗ、ㄕ/ㄙ），不換成讀音無關的字。")
+            rules.append("- 例如「地球有多元」應為「地球有多圓」。")
         } else {
-            rules.append("- 【嚴格完全同音優先】：僅修正完全同音之錯字（同聲母、同韻母、同聲調）。絕對嚴禁換成讀音完全無關的字（例如「元」與「圓」同音，可校正為「地球有多圓」，但不得改成「大」）。")
+            rules.append("- 只改完全同音錯字（同聲母、韻母、聲調），例如「地球有多元」應為「地球有多圓」。")
         }
 
         if fluencyEnabled {
-            rules.append("- 若語意不通順或贅字過多，可適度修飾為自然流暢的中文（字數可增減）。")
+            rules.append("- 不通順或贅字可適度潤飾，字數可增減。")
         } else if !clozeEnabled {
-            rules.append("- 校正後字數必須與原句完全一致（一字對一字替換）。")
+            rules.append("- 字數與原句一致。")
         }
 
-        rules.append("- 特別專有名詞：本輸入法名稱為「思脈注音」（亦稱「思脈」，讀音為 ㄙ ㄇㄞˋ ㄓㄨˋ ㄧㄣ），若使用者輸入同音或近音字（如「斯麥注音」、「私脈」等）時，應優先校正為「思脈注音」或「思脈」。")
-        rules.append("- 僅修正錯誤，正確文字保持原樣。")
-        rules.append("- 嚴禁輸出「無需校正」、「無須校正」、「不需校正」、「完全正確」、「是正確的用詞」等任何評註、確認或說明性文字；若原句已完全正確，請原樣輸出原句本身。")
-        rules.append("- 嚴禁輸出任何思考過程、分析、推理或 thinking 標籤；僅輸出校正後的最終句子。")
+        rules.append("- 專名：思脈注音（思脈），如斯麥注音、私脈。")
+        rules.append("- 正確文字保持原樣。")
+        rules.append("- 原句正確就原樣輸出，不加評註。")
+        rules.append("- 只輸出校正後句子，無分析、引號、拼音或解釋。")
         if !sentence.contains("\n") {
-            rules.append("- 原句為單行文字，輸出亦必須為單行，嚴禁包含任何換行符號。")
+            rules.append("- 單行原句不新增換行。")
         }
-        rules.append("- 直接輸出校正後的整句結果，不要添加任何引號、拼音或多餘解釋。")
 
         let rulesText = rules.joined(separator: "\n")
         return """
-        你是繁體中文注音輸入法整句語意校正專家。
-        請根據真實語境校正使用者輸入的語句。
-
-        校正規則：
+        你是台灣繁體中文注音校正器。
         \(rulesText)
         """
     }
 
     private func performCorrectSentence(sentence: String, isTerminal: Bool = false, isAiCli: Bool = false) async -> String? {
+        let trimmedSentence = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isExplicitShell = trimmedSentence.hasPrefix("$$") || trimmedSentence.hasSuffix("$$")
+        let isPromptTrigger = trimmedSentence.hasPrefix(">>") || trimmedSentence.hasPrefix("》》") || trimmedSentence.hasPrefix("。。") || trimmedSentence.hasPrefix("..") || trimmedSentence.hasSuffix(">>") || trimmedSentence.hasSuffix("》》") || trimmedSentence.hasSuffix("。。") || trimmedSentence.hasSuffix("..")
+        let isShellCommand = (isExplicitShell || (isTerminal && !isAiCli && isPromptTrigger)) && Preferences.afmPromptOptimizerEnabled
+        let isPromptOptimization = (!isShellCommand && isPromptTrigger) && Preferences.afmPromptOptimizerEnabled
+        let isCloze = Preferences.afmClozeFillingEnabled && (sentence.contains("??") || sentence.contains("？？"))
+        let isExplicit = isShellCommand || isPromptOptimization || isCloze
+        let primaryBudget: TimeInterval = isExplicit ? 6.0 : 3.2
+        let fallbackBudget: TimeInterval = isExplicit ? 4.0 : 3.0
+
+        return await withCorrectionFallback(primaryBudget: primaryBudget, fallbackBudget: fallbackBudget, label: "WHOLE-SENTENCE") { endpoint, isQwen, remaining in
+            await performCorrectSentenceWithEndpoint(sentence: sentence, endpoint: endpoint, isQwen: isQwen, isTerminal: isTerminal, isAiCli: isAiCli, requestTimeout: remaining)
+        }
+    }
+
+    private func withCorrectionFallback(primaryBudget: TimeInterval, fallbackBudget: TimeInterval, label: String, attempt: (String, Bool, TimeInterval) async -> String?) async -> String? {
         // 1. Try Qwen endpoints (supports LAN, Tailscale, or custom URL)
         let qwenCandidates = AFMEndpointResolver.shared.qwenEndpoints()
+        let primaryStart = ProcessInfo.processInfo.systemUptime
+        var previousFailureDuration: TimeInterval = 0
         for endpoint in qwenCandidates {
             try? Task.checkCancellation()
             if Task.isCancelled { return nil }
-            if let result = await performCorrectSentenceWithEndpoint(sentence: sentence, endpoint: endpoint, isQwen: true, isTerminal: isTerminal, isAiCli: isAiCli) {
+            if previousFailureDuration >= 1.0 { break }
+            let remaining = primaryBudget - (ProcessInfo.processInfo.systemUptime - primaryStart)
+            guard remaining > 0 else { break }
+            let attemptStart = ProcessInfo.processInfo.systemUptime
+            if let result = await attempt(endpoint, true, remaining) {
+                guard !Task.isCancelled else { return nil }
                 AFMEndpointResolver.shared.markQwenSuccess(url: endpoint)
                 return result
-            } else {
-                if Task.isCancelled { return nil }
-                AFMEndpointResolver.shared.markQwenFailure(url: endpoint)
             }
+            previousFailureDuration = ProcessInfo.processInfo.systemUptime - attemptStart
+            if Task.isCancelled { return nil }
+            AFMEndpointResolver.shared.markQwenFailure(url: endpoint)
         }
 
-        // 2. Fallback to on-device AFM (~3B) on localhost (MacBook and mac-mini both have local AFM)
-        AFMDevLogger.shared.log("FALLING BACK TO ON-DEVICE AFM (127.0.0.1)")
+        // 2. Fallback to AFM via existing resolver (custom remote URL or localhost defaults)
         let afmCandidates = AFMEndpointResolver.shared.afmEndpoints()
+        AFMDevLogger.shared.log("\(label) FALLING BACK TO AFM endpoints: \(afmCandidates.joined(separator: ", "))")
+        let fallbackStart = ProcessInfo.processInfo.systemUptime
         for endpoint in afmCandidates {
             try? Task.checkCancellation()
             if Task.isCancelled { return nil }
-            if let result = await performCorrectSentenceWithEndpoint(sentence: sentence, endpoint: endpoint, isQwen: false, isTerminal: isTerminal, isAiCli: isAiCli) {
+            let remaining = fallbackBudget - (ProcessInfo.processInfo.systemUptime - fallbackStart)
+            guard remaining > 0 else { break }
+            if let result = await attempt(endpoint, false, remaining) {
+                guard !Task.isCancelled else { return nil }
                 return result
             }
+            if Task.isCancelled { return nil }
         }
+        AFMDevLogger.shared.log("\(label) ALL ROUTES FAILED")
         return nil
     }
 
@@ -589,43 +614,9 @@ internal struct AFMAssistClient: Sendable {
         isTerminal: Bool = false,
         isAiCli: Bool = false
     ) async -> String? {
-        let qwenCandidates = AFMEndpointResolver.shared.qwenEndpoints()
-        for endpoint in qwenCandidates {
-            try? Task.checkCancellation()
-            if Task.isCancelled { return nil }
-            if let result = await performDeepContextCorrectSentenceWithEndpoint(
-                sentence: sentence,
-                precedingContext: precedingContext,
-                endpoint: endpoint,
-                isQwen: true,
-                isTerminal: isTerminal,
-                isAiCli: isAiCli
-            ) {
-                AFMEndpointResolver.shared.markQwenSuccess(url: endpoint)
-                return result
-            } else {
-                if Task.isCancelled { return nil }
-                AFMEndpointResolver.shared.markQwenFailure(url: endpoint)
-            }
+        return await withCorrectionFallback(primaryBudget: 5.0, fallbackBudget: 3.0, label: "DEEP-CONTEXT") { endpoint, isQwen, remaining in
+            await performDeepContextCorrectSentenceWithEndpoint(sentence: sentence, precedingContext: precedingContext, endpoint: endpoint, isQwen: isQwen, isTerminal: isTerminal, isAiCli: isAiCli, requestTimeout: remaining)
         }
-
-        AFMDevLogger.shared.log("DEEP-CONTEXT FALLING BACK TO ON-DEVICE AFM")
-        let afmCandidates = AFMEndpointResolver.shared.afmEndpoints()
-        for endpoint in afmCandidates {
-            try? Task.checkCancellation()
-            if Task.isCancelled { return nil }
-            if let result = await performDeepContextCorrectSentenceWithEndpoint(
-                sentence: sentence,
-                precedingContext: precedingContext,
-                endpoint: endpoint,
-                isQwen: false,
-                isTerminal: isTerminal,
-                isAiCli: isAiCli
-            ) {
-                return result
-            }
-        }
-        return nil
     }
 
     private func performDeepContextCorrectSentenceWithEndpoint(
@@ -634,7 +625,8 @@ internal struct AFMAssistClient: Sendable {
         endpoint: String,
         isQwen: Bool,
         isTerminal: Bool = false,
-        isAiCli: Bool = false
+        isAiCli: Bool = false,
+        requestTimeout: TimeInterval
     ) async -> String? {
         let startTime = Date()
         do {
@@ -647,8 +639,7 @@ internal struct AFMAssistClient: Sendable {
 
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            let isCachedWorking = (endpoint == AFMEndpointResolver.shared.cachedWorkingURL)
-            request.timeoutInterval = isCachedWorking ? 3.0 : 2.0
+            request.timeoutInterval = requestTimeout
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
             let sysPrompt = """
@@ -675,7 +666,7 @@ internal struct AFMAssistClient: Sendable {
             var body: [String: Any] = [
                 "model": isQwen ? "spark-vllm-docker" : "system",
                 "temperature": 0.0,
-                "max_tokens": 128,
+                "max_tokens": isQwen ? 256 : 128,
                 "stream": false,
                 "messages": [
                     ["role": "system", "content": sysPrompt],
@@ -684,7 +675,8 @@ internal struct AFMAssistClient: Sendable {
             ]
             if isQwen {
                 body["chat_template_kwargs"] = [
-                    "enable_thinking": false
+                    "enable_thinking": false,
+                    "reasoning_effort": "low"
                 ]
             }
 
@@ -693,6 +685,7 @@ internal struct AFMAssistClient: Sendable {
             AFMDevLogger.shared.log("DEEP-CONTEXT (\(tag)) REQUEST [\(endpoint)]: sentence='\(sentence)', context='\(precedingContext)'")
 
             let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
             guard let httpResponse = response as? HTTPURLResponse,
                   (200...299).contains(httpResponse.statusCode)
             else {
@@ -994,7 +987,7 @@ internal struct AFMAssistClient: Sendable {
         return command
     }
 
-    private func performCorrectSentenceWithEndpoint(sentence: String, endpoint: String, isQwen: Bool, isTerminal: Bool = false, isAiCli: Bool = false) async -> String? {
+    private func performCorrectSentenceWithEndpoint(sentence: String, endpoint: String, isQwen: Bool, isTerminal: Bool = false, isAiCli: Bool = false, requestTimeout: TimeInterval) async -> String? {
         let startTime = Date()
         do {
             try Task.checkCancellation()
@@ -1020,8 +1013,7 @@ internal struct AFMAssistClient: Sendable {
 
             AFMDevLogger.shared.log("TRIGGER EVAL: isExplicitShell=\(isExplicitShell), isPromptTrigger=\(isPromptTrigger), isTerminal=\(isTerminal), isAiCli=\(isAiCli) -> isShell=\(isShellCommand), isPromptOpt=\(isPromptOptimization)")
 
-            let isCachedWorking = (endpoint == AFMEndpointResolver.shared.cachedWorkingURL)
-            request.timeoutInterval = (isPromptOptimization || isShellCommand) ? 10.0 : (isCachedWorking ? 2.5 : 1.5)
+            request.timeoutInterval = requestTimeout
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
             var allowsLengthChange = false
@@ -1107,7 +1099,7 @@ internal struct AFMAssistClient: Sendable {
             var body: [String: Any] = [
                 "model": isQwen ? "spark-vllm-docker" : "system",
                 "temperature": (isPromptOptimization || isShellCommand) ? 0.1 : 0.0,
-                "max_tokens": (isPromptOptimization || isShellCommand) ? 100 : 128,
+                "max_tokens": isQwen ? ((isPromptOptimization || isShellCommand) ? 384 : 256) : ((isPromptOptimization || isShellCommand) ? 100 : 128),
                 "stream": false,
                 "messages": [
                     ["role": "system", "content": sysPrompt],
@@ -1116,7 +1108,8 @@ internal struct AFMAssistClient: Sendable {
             ]
             if isQwen {
                 body["chat_template_kwargs"] = [
-                    "enable_thinking": false
+                    "enable_thinking": false,
+                    "reasoning_effort": (isPromptOptimization || isShellCommand) ? "medium" : "low"
                 ]
             }
 
@@ -1136,7 +1129,8 @@ internal struct AFMAssistClient: Sendable {
                 return nil
             }
 
-            guard let rawReply = Self.extractContent(from: data) else {
+            guard let rawReply = Self.extractContent(from: data),
+                  !rawReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 AFMDevLogger.shared.log("WHOLE-SENTENCE (\(tag)) INVALID REPLY in \(elapsedMs)ms [\(endpoint)]")
                 return nil
             }

@@ -1843,7 +1843,8 @@ extension McBopomofoInputMethodController {
                     await afmClient.correctSentence(sentence: sentence, isTerminal: isTerminal, isAiCli: isAiCli)
                 }
                 group.addTask {
-                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    // Explicit AI only; ordinary Enter already takes the native fast path.
+                    try? await Task.sleep(nanoseconds: 10_500_000_000)
                     return nil
                 }
                 if let first = await group.next() {
@@ -1882,7 +1883,7 @@ extension McBopomofoInputMethodController {
                     AFMDevLogger.shared.log("ENTER AFM LENGTH MISMATCH REJECTED: '\(sentence)' -> '\(corr)'")
                 }
             } else {
-                AFMDevLogger.shared.log("ENTER AFM UNCHANGED OR TIMED OUT: '\(sentence)'")
+                AFMDevLogger.shared.log(corrected == nil ? "ENTER AFM UNAVAILABLE; COMMIT ORIGINAL" : "ENTER AFM UNCHANGED")
             }
 
             self.keyHandler.clear()
@@ -1971,7 +1972,7 @@ extension McBopomofoInputMethodController {
                     selectionRange: NSMakeRange(Int(inputting.cursorIndex), 0),
                     replacementRange: NSMakeRange(NSNotFound, NSNotFound)
                 )
-                AFMDevLogger.shared.log("DEEP-CONTEXT UNCHANGED: '\(sentence)'")
+                AFMDevLogger.shared.log(corrected == nil ? "DEEP-CONTEXT UNAVAILABLE; KEEP ORIGINAL" : "DEEP-CONTEXT UNCHANGED")
                 return
             }
 
@@ -2230,7 +2231,7 @@ extension McBopomofoInputMethodController {
                     )
                 }
                 AFMAssistDiagnostics.shared.record(.unchanged_or_rejected)
-                AFMDevLogger.shared.log("AFM WHOLE-SENTENCE UNCHANGED: '\(sentence)'")
+                AFMDevLogger.shared.log(correctedSentence == nil ? "AFM WHOLE-SENTENCE UNAVAILABLE; KEEP ORIGINAL" : "AFM WHOLE-SENTENCE UNCHANGED")
                 return
             }
 
