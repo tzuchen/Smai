@@ -12,6 +12,7 @@ It does NOT install, register, or modify system preferences.
 import argparse
 import os
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -26,7 +27,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 # Expected identity values from Source/McBopomofo-Info.plist
 EXPECTED_BUNDLE_ID = "org.orin.inputmethod.Smai"
 EXPECTED_PKG_IDENTIFIER = "org.orin.inputmethod.Smai.pkg"
-EXPECTED_PKG_VERSION = "1.0.0"
 EXPECTED_INSTALL_LOCATION = "/Library/Input Methods"
 
 # Default paths
@@ -207,7 +207,7 @@ def generate_component_plist(staging_root: Path, component_plist_path: Path) -> 
     print(f"[pkgbuild] Components plist modified: {len(plist)} component(s) set to non-relocatable with strict identifier.")
 
 
-def build_package(staging_root: Path, component_plist_path: Path, output_pkg: Path) -> None:
+def build_package(staging_root: Path, component_plist_path: Path, output_pkg: Path, pkg_version: str) -> None:
     """
     Build the final package using pkgbuild with the specified options.
     """
@@ -234,7 +234,6 @@ fi
 
 # 4. 終止舊有進程
 killall -9 Smai 2>/dev/null || true
-killall -9 McBopomofo 2>/dev/null || true
 sleep 0.4
 
 # 5. 在當前 Console 登入使用者的 Aqua Session 下自動重新喚醒 Smai
@@ -258,7 +257,7 @@ exit 0
             "--component-plist", str(component_plist_path),
             "--scripts", str(scripts_dir),
             "--identifier", EXPECTED_PKG_IDENTIFIER,
-            "--version", EXPECTED_PKG_VERSION,
+            "--version", pkg_version,
             "--install-location", EXPECTED_INSTALL_LOCATION,
             "--ownership", "recommended",
             str(output_pkg),
@@ -276,7 +275,7 @@ exit 0
                 "--root", str(staging_root),
                 "--component-plist", str(component_plist_path),
                 "--identifier", EXPECTED_PKG_IDENTIFIER,
-                "--version", EXPECTED_PKG_VERSION,
+                "--version", pkg_version,
                 "--install-location", EXPECTED_INSTALL_LOCATION,
                 "--ownership", "recommended",
                 str(output_pkg),
@@ -287,14 +286,14 @@ exit 0
     print("[pkgbuild] Package built successfully.")
 
 
-def print_summary(output_pkg: Path) -> None:
+def print_summary(output_pkg: Path, pkg_version: str) -> None:
     """Print final path and installation instructions."""
     print("\n" + "=" * 60)
     print("Package Build Summary")
     print("=" * 60)
     print(f"Output: {output_pkg}")
     print(f"Identifier: {EXPECTED_PKG_IDENTIFIER}")
-    print(f"Version: {EXPECTED_PKG_VERSION}")
+    print(f"Version: {pkg_version}")
     print(f"Install Location: {EXPECTED_INSTALL_LOCATION}")
     print("\nInstallation Command (requires administrator authentication):")
     print(f"  /usr/sbin/installer -pkg \"{output_pkg}\" -target /")
@@ -344,6 +343,10 @@ def main() -> None:
 
     # Preflight identity check
     preflight_identity(source_app)
+    with (source_app / "Contents" / "Info.plist").open("rb") as info:
+        pkg_version = plistlib.load(info).get("CFBundleShortVersionString")
+    if not isinstance(pkg_version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", pkg_version):
+        raise ValueError("Invalid package version in source app Info.plist")
 
     # Verify codesign
     verify_codesign(source_app)
@@ -369,10 +372,10 @@ def main() -> None:
         generate_component_plist(staging_root, component_plist_path)
 
         # Build the package
-        build_package(staging_root, component_plist_path, output_pkg)
+        build_package(staging_root, component_plist_path, output_pkg, pkg_version)
 
     # Print summary
-    print_summary(output_pkg)
+    print_summary(output_pkg, pkg_version)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,6 @@ deploy() {
 
     echo "🔄 [4/5] 重啟思脈注音進程..."
     killall -9 Smai 2>/dev/null || true
-    killall -9 McBopomofo 2>/dev/null || true
     sleep 0.3
     open "$TARGET_APP" 2>/dev/null || nohup "$TARGET_APP/Contents/MacOS/Smai" >/dev/null 2>&1 &
 

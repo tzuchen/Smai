@@ -313,8 +313,8 @@ extension CandidateController {
 }
 
 struct SmaiVersion {
-    static let current = "1.4.6"
-    static let build = "20261229"
+    static let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+    static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
     static var displayString: String {
         return "v\(current) (Build \(build))"
     }
@@ -331,10 +331,12 @@ class McBopomofoInputMethodController: IMKInputController {
     var keyHandler: KeyHandler = KeyHandler()
     var state: InputState = InputState.Empty()
 
+    private let imeTrace = IMECompatibilityTrace()
     private let afmClient = AFMAssistClient()
     private let afmRequestGate = AFMRequestGate()
     private var afmTask: Task<Void, Never>?
     private var isEnterCommitPending: Bool = false
+    private var deepCorrectionPolicy = AFMDeepCorrectionPolicy()
     private var lastSentenceEndDownTimestamp: TimeInterval = 0
     private var lastSentenceEndDownBuffer: String = ""
     private var manualCandidateInteraction: Bool = false
@@ -392,6 +394,7 @@ class McBopomofoInputMethodController: IMKInputController {
     }
 
     override func menu() -> NSMenu! {
+        imeTrace.record(.menuRequest, client: currentClient, state: compatTraceState(state))
         let menu = NSMenu(title: "Input Method Menu")
 
         let chineseConversionItem = menu.addItem(
@@ -479,6 +482,12 @@ class McBopomofoInputMethodController: IMKInputController {
                 action: #selector(toggleVoiceInput(_:)), keyEquivalent: "")
             voiceItem.target = self
 
+            let sentenceDiagnosticsItem = afmSubmenu.addItem(
+                withTitle: "本機句子診斷（選用）…",
+                action: #selector(toggleSentenceDiagnostics(_:)), keyEquivalent: "")
+            sentenceDiagnosticsItem.target = self
+            sentenceDiagnosticsItem.state = UserDefaults.standard.bool(forKey: "SmaiSentenceDiagnosticsEnabled").state
+
             afmAssistItem.submenu = afmSubmenu
             menu.addItem(afmAssistItem)
         }
@@ -562,12 +571,16 @@ class McBopomofoInputMethodController: IMKInputController {
             withTitle: "關於思脈注音 (\(SmaiVersion.displayString))…",
             action: #selector(showAbout(_:)), keyEquivalent: "")
         aboutItem.target = self
+        imeTrace.record(.menuReturn, client: currentClient, state: compatTraceState(state), menuCount: menu.items.count)
         return menu
     }
 
     // MARK: - IMKStateSetting protocol methods
 
     override func activateServer(_ client: Any!) {
+        imeTrace.activate(client)
+        lastSentenceEndDownTimestamp = 0; lastSentenceEndDownBuffer = ""
+        defer { imeTrace.record(.activateReturn, client: client, state: compatTraceState(state)) }
         AFMDevLogger.shared.log("SMAI SERVER ACTIVATED: \(SmaiVersion.displayString)")
         cancelAFMRequest()
         UserDefaults.standard.synchronize()
@@ -589,6 +602,9 @@ class McBopomofoInputMethodController: IMKInputController {
     }
 
     override func deactivateServer(_ client: Any!) {
+        imeTrace.deactivate(client)
+        lastSentenceEndDownTimestamp = 0; lastSentenceEndDownBuffer = ""
+        defer { imeTrace.record(.deactivateReturn, client: client, state: compatTraceState(state)) }
         cancelAFMRequest()
         if slashTracker.isActive {
             let text = slashTracker.buffer
@@ -653,6 +669,7 @@ class McBopomofoInputMethodController: IMKInputController {
     }
 
     override func recognizedEvents(_ sender: Any!) -> Int {
+        imeTrace.record(.recognized, client: sender)
         let events: NSEvent.EventTypeMask = [.keyDown, .keyUp, .flagsChanged]
         return Int(events.rawValue)
     }
@@ -664,6 +681,7 @@ class McBopomofoInputMethodController: IMKInputController {
             return false
         }
 
+        if event.type == .keyDown { imeTrace.record(.keyDown, client: client, state: compatTraceState(state)) }
         let isDiagnosticEvent = (event.type == .keyDown || event.type == .flagsChanged)
         let beforeStateLabel = afmDiagnosticsStateLabel(for: state)
         let diagnosticEventKind = (event.type == .keyDown) ? "keydown" : "flags"
@@ -842,16 +860,10 @@ class McBopomofoInputMethodController: IMKInputController {
         }
 
         if event.type == .keyDown {
+            if event.keyCode != UInt16(kVK_DownArrow) { lastSentenceEndDownTimestamp = 0; lastSentenceEndDownBuffer = "" }
             let chars = event.characters ?? ""
             let charsNoMod = event.charactersIgnoringModifiers ?? ""
-            let flagsStr = [
-                event.modifierFlags.contains(.shift) ? "shift" : nil,
-                event.modifierFlags.contains(.control) ? "ctrl" : nil,
-                event.modifierFlags.contains(.option) ? "opt" : nil,
-                event.modifierFlags.contains(.command) ? "cmd" : nil,
-                event.modifierFlags.contains(.capsLock) ? "caps" : nil
-            ].compactMap { $0 }.joined(separator: "|")
-            AFMDevLogger.shared.log("KEY DOWN keyCode=\(event.keyCode), chars='\(chars)', charsNoMod='\(charsNoMod)', flags=[\(flagsStr)]")
+
 
             let isCapsActive = event.modifierFlags.contains(.capsLock)
                 || NSEvent.modifierFlags.contains(.capsLock)
@@ -1041,6 +1053,10 @@ class McBopomofoInputMethodController: IMKInputController {
             // 6. Deep Context Re-evaluation (Option C: Double-Down at sentence end, or Shift+Down)
             let isDownKey = (event.keyCode == UInt16(kVK_DownArrow))
             if isDownKey && Preferences.afmAssistEnabled && keyHandler.inputMode == .bopomofo {
+                if deepCorrectionPolicy.shouldConsumeDown(currentToken: afmRequestGate.token(), isInputting: state is InputState.Inputting, sameClient: client is IMKTextInput && (currentClient as AnyObject?) === (client as AnyObject?), hasCommand: hasCmd, hasControl: hasCtrl, hasOption: hasOpt) {
+                    AFMDevLogger.shared.log("DEEP-CONTEXT DOWN IGNORED WHILE PENDING")
+                    return true
+                }
                 // Direct shortcut: Shift + Down in Inputting state
                 if hasShift && !hasCmd && !hasCtrl && !hasOpt {
                     if let inputting = state as? InputState.Inputting {
@@ -1105,7 +1121,12 @@ class McBopomofoInputMethodController: IMKInputController {
             }
         }
 
+        if event.type == .keyDown { imeTrace.record(.handleResult, client: client, state: compatTraceState(state), handled: result) }
         return result
+    }
+
+    private func compatTraceState(_ s: InputState) -> IMECompatibilityTrace.State {
+        switch afmDiagnosticsStateLabel(for: s) { case "Empty": return .empty; case "Inputting": return .inputting; case "ChoosingCandidate": return .choosing; case "Committing": return .committing; default: return .other }
     }
 
     private func afmDiagnosticsStateLabel(for state: InputState) -> String {
@@ -1311,6 +1332,21 @@ class McBopomofoInputMethodController: IMKInputController {
         Preferences.afmAssistEnabled = anySubFeature
         if !anySubFeature {
             cancelAFMRequest()
+        }
+    }
+
+    @objc func toggleSentenceDiagnostics(_ sender: Any?) {
+        if UserDefaults.standard.bool(forKey: "SmaiSentenceDiagnosticsEnabled") {
+            UserDefaults.standard.set(false, forKey: "SmaiSentenceDiagnosticsEnabled")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "啟用本機句子診斷？"
+        alert.informativeText = "符合條件的中文句子及校正前後文字只保存在此使用者的 ~/Library/Logs/Smai，可能含私人內容，不會自動上傳。安全輸入期間不記錄。可隨時關閉。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "啟用")
+        if alert.runModal() == .alertSecondButtonReturn {
+            UserDefaults.standard.set(true, forKey: "SmaiSentenceDiagnosticsEnabled")
         }
     }
 
@@ -1573,6 +1609,7 @@ extension McBopomofoInputMethodController {
         cancelAFMRequest()
         let previous = state
         state = newState
+        imeTrace.record(.stateTransition, client: client, state: compatTraceState(newState))
 
         if newState is InputState.ChoosingCandidate {
             manualCandidateInteraction = true
@@ -1631,6 +1668,7 @@ extension McBopomofoInputMethodController {
         afmTask?.cancel()
         afmTask = nil
         isEnterCommitPending = false
+        deepCorrectionPolicy.cancel()
         afmRequestGate.invalidate()
         if let current = state as? InputState.Inputting {
             current.afmPendingRange = NSMakeRange(NSNotFound, 0)
@@ -1942,12 +1980,14 @@ extension McBopomofoInputMethodController {
         let token = afmRequestGate.token()
         let afmClient = self.afmClient
 
+        deepCorrectionPolicy.start(token: token)
         AFMDevLogger.shared.log("DEEP-CONTEXT TRIGGERED: sentence='\(sentence)', context='\(precedingContext)'")
 
         afmTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
 
-            let corrected = await afmClient.deepContextCorrectSentence(
+            defer { self.deepCorrectionPolicy.finish(token: token) }
+            let rawCorrected = await afmClient.deepContextCorrectSentence(
                 sentence: sentence,
                 precedingContext: precedingContext,
                 isTerminal: isTerminal,
@@ -1962,6 +2002,13 @@ extension McBopomofoInputMethodController {
             else {
                 AFMDevLogger.shared.log("DEEP-CONTEXT STALE or CANCELLED token=\(token)")
                 return
+            }
+
+            let corrected: String? = rawCorrected.flatMap { candidate in
+                if Preferences.chineseConversionEnabled {
+                    return candidate
+                }
+                return AFMAssistClient.preserveTraditionalCorrection(original: sentence, candidate: candidate, convert: { OpenCCBridge.shared.convertToTraditional($0) })
             }
 
             inputting.afmPendingRange = NSMakeRange(NSNotFound, 0)
@@ -2023,6 +2070,7 @@ extension McBopomofoInputMethodController {
 
             AFMAssistDiagnostics.shared.record(.applied)
             AFMDevLogger.shared.log("DEEP-CONTEXT APPLIED & HIGHLIGHTED: '\(sentence)' -> '\(corrected)', changedRanges=\(changedRanges)")
+            AFMDevLogger.shared.logDeepPair(original: sentence, corrected: corrected)
 
             self.handle(state: newState, client: textClient)
         }
@@ -2348,9 +2396,10 @@ extension McBopomofoInputMethodController {
             return
         }
 
-        AFMDevLogger.shared.log("COMMIT text='\(buffer)'")
+        AFMDevLogger.shared.logCommit(text: buffer)
         RecentCommitHistoryTracker.shared.append(buffer)
 
+        if client is IMKTextInput { imeTrace.record(.commitCall, client: client, state: compatTraceState(state)) }
         (client as? IMKTextInput)?.insertText(
             buffer, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
     }
@@ -2444,6 +2493,7 @@ extension McBopomofoInputMethodController {
         }
 
         let replacementRange = state.afmReplacementRange
+        imeTrace.record(.markedCall, client: client, state: .inputting)
         client.setMarkedText(
             state.attributedString, selectionRange: NSMakeRange(Int(state.cursorIndex), 0),
             replacementRange: replacementRange)

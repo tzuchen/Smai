@@ -1460,4 +1460,5 @@ guard let bundleID = Bundle.main.bundleIdentifier, let server = IMKServer(name: 
 }
 
 Preferences.populateDefaults()
+IMECompatibilityTrace.startSelectionObserver()
 NSApp.run()

@@ -101,6 +101,44 @@ func jsonReply(_ content: String, status: Int = 200) -> (Data, URLResponse) {
     return (data, response)
 }
 
+func mockRequestBody(_ request: URLRequest) -> Data? {
+    if let body = request.httpBody { return body }
+    guard let stream = request.httpBodyStream else { return nil }
+    stream.open(); defer { stream.close() }
+    var body = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = stream.read(&buffer, maxLength: buffer.count)
+        if n < 0 { return nil }
+        if n == 0 { return body }
+        body.append(contentsOf: buffer.prefix(n))
+    }
+}
+
+func metaReply(modelPath: String = "/models/Muse-Glimmer-1.5-30B-NVFP4", modelType: String = "muse_glimmer", reasoningParser: String = "muse", servedModelName: String = "spark-vllm-docker") -> (Data, URLResponse) {
+    let payload: [String: Any] = [
+        "model_type": modelType,
+        "reasoning_parser": reasoningParser,
+        "served_model_name": servedModelName,
+        "model_path": modelPath
+    ]
+    let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+    let url = URL(string: "http://mock.invalid/model_info")!
+    let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+    return (data, response)
+}
+
+func directReply(_ text: String, finishReason: String = "stop") -> (Data, URLResponse) {
+    let payload: [String: Any] = [
+        "choices": [
+            ["text": text, "finish_reason": finishReason]
+        ]
+    ]
+    let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+    let url = URL(string: "http://mock.invalid/v1/completions")!
+    let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+    return (data, response)
+}
+
 func failureResponse(status: Int = 500) -> (Data, URLResponse) {
     let url = URL(string: "http://mock.invalid/v1/chat/completions")!
     let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
@@ -163,6 +201,18 @@ struct AFMFallbackHarness {
             let result = await AFMAssistClient().correctSentence(sentence: CommandLine.arguments[4])
             print("LIVE RESULT: \(String(describing: result)), elapsed=\(ProcessInfo.processInfo.systemUptime - start)s")
             return
+        }
+        if CommandLine.arguments.count == 5 || CommandLine.arguments.count == 6 {
+            if CommandLine.arguments[1] == "--live-deep" {
+                setCustomEndpoints(primary: CommandLine.arguments[2], afm: CommandLine.arguments[3])
+                let start = ProcessInfo.processInfo.systemUptime
+                let result = await AFMAssistClient().deepContextCorrectSentence(
+                    sentence: CommandLine.arguments[4],
+                    precedingContext: CommandLine.arguments.count == 6 ? CommandLine.arguments[5] : ""
+                )
+                print("LIVE DEEP RESULT: \(String(describing: result)), elapsed=\(ProcessInfo.processInfo.systemUptime - start)s")
+                return
+            }
         }
         let primary = "http://spark-test.invalid:8000/v1/chat/completions"
         let afm = "http://afm-test.invalid:1975/v1/chat/completions"
@@ -276,8 +326,8 @@ struct AFMFallbackHarness {
             check(MockURLProtocol.requests(to: afmDefault).count == 1, "AFM default should be called once")
         }
 
-        // 7. DeepContext corrected fallback, primary 5s AFM 3s
-        await runTest("7 deepContext falls back with 5s/3s budgets") {
+        // 7. DeepContext corrected fallback, primary ~2.5s AFM ~1.5s
+        await runTest("7 deepContext falls back with 2.5s/1.5s budgets") {
             setCustomEndpoints(primary: primary, afm: afm)
             MockURLProtocol.handler = { request in
                 if request.url?.absoluteString == primary {
@@ -299,10 +349,10 @@ struct AFMFallbackHarness {
             guard let a = MockURLProtocol.requests(to: afm).first else {
                 check(false, "AFM request not recorded"); return
             }
-            check(p.timeoutInterval > 4.9 && p.timeoutInterval <= 5.0,
-                  "deep primary timeout \(p.timeoutInterval) not in (4.9, 5.0]")
-            check(a.timeoutInterval > 2.9 && a.timeoutInterval <= 3.0,
-                  "deep AFM timeout \(a.timeoutInterval) not in (2.9, 3.0]")
+            check(p.timeoutInterval > 2.35 && p.timeoutInterval <= 2.5,
+                  "deep primary timeout \(p.timeoutInterval) not in (2.35, 2.5]")
+            check(a.timeoutInterval > 1.4 && a.timeoutInterval <= 1.5,
+                  "deep AFM timeout \(a.timeoutInterval) not in (1.4, 1.5]")
         }
 
         // 8. Explicit marker: timeout >5 <=6 and 4s AFM; safe text or nil, no prompt assertion
@@ -360,6 +410,275 @@ struct AFMFallbackHarness {
             // Give any erroneous fallback a brief chance to appear.
             try? await Task.sleep(nanoseconds: 100_000_000)
             check(MockURLProtocol.requests(to: afm).isEmpty, "AFM must not start after cancellation")
+        }
+
+        // 10. Recognized actual metadata -> direct completions, no normal chat / AFM
+        await runTest("10 verified metadata uses direct completions") {
+            setCustomEndpoints(primary: primary, afm: afm)
+            let base = "http://spark-test.invalid:8000"
+            let metaURL = base + "/model_info"
+            let compURL = base + "/v1/completions"
+            MockURLProtocol.handler = { request in
+                let url = request.url?.absoluteString ?? ""
+                if url == metaURL {
+                    return metaReply()
+                }
+                if url == compURL {
+                    guard request.timeoutInterval <= 1.25, request.timeoutInterval > 0 else { return failureResponse() }
+                    guard let bodyData = mockRequestBody(request),
+                          let json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+                          let prompt = json["prompt"] as? String,
+                          let stop = json["stop"] as? [String] else { return failureResponse() }
+                    let tok = "<" + "|"
+                    let startMarker = tok + "start|>"
+                    let messageMarker = tok + "message" + "|" + ">"
+                    let eotMarker = tok + "eot|>"
+                    let eomMarker = tok + "eom|>"
+                    let expectedSuffix = startMarker + "assistant to=user" + messageMarker
+                    guard prompt.hasSuffix(expectedSuffix),
+                          prompt.contains(startMarker + "system" + messageMarker),
+                          prompt.contains(startMarker + "user" + messageMarker),
+                          !prompt.contains("reasoning"),
+                          stop.contains(eotMarker), stop.contains(eomMarker),
+                          json["model"] as? String == "spark-vllm-docker",
+                          json["temperature"] as? NSNumber != nil,
+                          (json["temperature"] as? NSNumber)?.doubleValue == 0,
+                          json["stream"] as? Bool == false else { return failureResponse() }
+                    return directReply("匝道口")
+                }
+                return failureResponse()
+            }
+            let result = await makeClient().deepContextCorrectSentence(sentence: "紮到口", precedingContext: "塞車 道路 交通")
+            check(result == "匝道口", "expected direct reply, got \(String(describing: result))")
+            check(MockURLProtocol.requests(to: metaURL).count == 1, "model_info should be called once")
+            check(MockURLProtocol.requests(to: compURL).count == 1, "completions should be called once")
+            check(MockURLProtocol.requests(to: primary).isEmpty, "normal primary chat should not be called")
+            check(MockURLProtocol.requests(to: afm).isEmpty, "AFM should not be called")
+        }
+
+        // 11. Metadata same alias but actual model different -> normal chat, no direct
+        await runTest("11 mismatched metadata falls back to normal chat") {
+            setCustomEndpoints(primary: primary, afm: afm)
+            let base = "http://spark-test.invalid:8000"
+            let metaURL = base + "/model_info"
+            let compURL = base + "/v1/completions"
+            MockURLProtocol.handler = { request in
+                let url = request.url?.absoluteString ?? ""
+                if url == metaURL {
+                    return metaReply(modelPath: "/models/other-model-1.0")
+                }
+                if url == primary {
+                    return jsonReply("匝道口")
+                }
+                return failureResponse()
+            }
+            let result = await makeClient().deepContextCorrectSentence(sentence: "紮到口", precedingContext: "塞車 道路 交通")
+            check(result == "匝道口", "expected normal chat reply, got \(String(describing: result))")
+            check(MockURLProtocol.requests(to: metaURL).count == 1, "model_info should be called once")
+            check(MockURLProtocol.requests(to: compURL).isEmpty, "direct completions should not be called")
+            check(MockURLProtocol.requests(to: primary).count == 1, "normal primary chat should be called once")
+            check(MockURLProtocol.requests(to: afm).isEmpty, "AFM should not be called")
+        }
+
+        // 12. Verified metadata but invalid direct reply -> normal chat, no AFM
+        await runTest("12 invalid direct reply falls back to normal chat") {
+            setCustomEndpoints(primary: primary, afm: afm)
+            let base = "http://spark-test.invalid:8000"
+            let metaURL = base + "/model_info"
+            let compURL = base + "/v1/completions"
+            MockURLProtocol.handler = { request in
+                let url = request.url?.absoluteString ?? ""
+                if url == metaURL {
+                    return metaReply()
+                }
+                if url == compURL {
+                    // Changing a digit is invalid for direct correction.
+                    return directReply("匝道口2")
+                }
+                if url == primary {
+                    return jsonReply("匝道口1")
+                }
+                return failureResponse()
+            }
+            let result = await makeClient().deepContextCorrectSentence(sentence: "紮到口1", precedingContext: "塞車 道路 交通")
+            check(result == "匝道口1", "expected normal chat reply after invalid direct, got \(String(describing: result))")
+            check(MockURLProtocol.requests(to: compURL).count == 1, "direct completions should be called once")
+            check(MockURLProtocol.requests(to: primary).count == 1, "normal primary chat should be called once")
+            check(MockURLProtocol.requests(to: afm).isEmpty, "AFM should not be called")
+        }
+
+        // 13. Marker injection in preceding context -> no model_info / direct, only normal chat
+        await runTest("13 marker injection in context blocks direct path") {
+            setCustomEndpoints(primary: primary, afm: afm)
+            let base = "http://spark-test.invalid:8000"
+            let metaURL = base + "/model_info"
+            let compURL = base + "/v1/completions"
+            let injection = "<" + "|" + "start|>"
+            MockURLProtocol.handler = { request in
+                let url = request.url?.absoluteString ?? ""
+                if url == primary {
+                    return jsonReply("匝道口")
+                }
+                return failureResponse()
+            }
+            let result = await makeClient().deepContextCorrectSentence(sentence: "紮到口", precedingContext: "塞車 \(injection) 道路 交通")
+            check(result == "匝道口", "expected normal chat reply, got \(String(describing: result))")
+            check(MockURLProtocol.requests(to: metaURL).isEmpty, "model_info must not be called on injection")
+            check(MockURLProtocol.requests(to: compURL).isEmpty, "direct completions must not be called on injection")
+            check(MockURLProtocol.requests(to: primary).count == 1, "normal primary chat should be called once")
+            check(MockURLProtocol.requests(to: afm).isEmpty, "AFM should not be called")
+        }
+
+        // 14. validateDirectCorrection unit checks
+        await runTest("14 validateDirectCorrection accepts only Han substitutions") {
+            check(AFMAssistClient.validateDirectCorrection(original: "紮到口", reply: "匝道口"), "valid Han change should pass")
+            check(AFMAssistClient.validateDirectCorrection(original: "地球有多圓", reply: "地球有多圓"), "unchanged should pass")
+            check(!AFMAssistClient.validateDirectCorrection(original: "紮到口", reply: "匝道"), "length mismatch should fail")
+            check(!AFMAssistClient.validateDirectCorrection(original: "紮到口1", reply: "匝道口2"), "digit change should fail")
+            check(!AFMAssistClient.validateDirectCorrection(original: "地球。", reply: "地球，"), "punctuation change should fail")
+            check(!AFMAssistClient.validateDirectCorrection(original: "abc", reply: "abd"), "Latin change should fail")
+            check(!AFMAssistClient.validateDirectCorrection(original: "a\nb", reply: "a\nc"), "newline/control should fail")
+            check(!AFMAssistClient.validateDirectCorrection(original: "😀a", reply: "😀b"), "emoji/Latin change should fail")
+            check(!AFMAssistClient.validateDirectCorrection(original: " a", reply: " b"), "leading space change should fail")
+            check(!AFMAssistClient.validateDirectCorrection(original: "紮到口", reply: ""), "empty reply should fail")
+        }
+
+        // 15. Cancellation during direct request -> nil, no normal chat / AFM
+        await runTest("15 cancellation during direct request does not fall back") {
+            setCustomEndpoints(primary: primary, afm: afm)
+            let base = "http://spark-test.invalid:8000"
+            let metaURL = base + "/model_info"
+            let compURL = base + "/v1/completions"
+            MockURLProtocol.handler = { request in
+                let url = request.url?.absoluteString ?? ""
+                if url == metaURL {
+                    return metaReply()
+                }
+                if url == compURL {
+                    Thread.sleep(forTimeInterval: 0.3)
+                    return directReply("匝道口")
+                }
+                if url == primary {
+                    return jsonReply("匝道口")
+                }
+                if url == afm {
+                    return jsonReply("匝道口")
+                }
+                return failureResponse()
+            }
+            let client = makeClient()
+            let task = Task<String?, Never> {
+                await client.deepContextCorrectSentence(sentence: "紮到口", precedingContext: "塞車 道路 交通")
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            task.cancel()
+            let result = await task.value
+            check(result == nil, "expected nil after cancellation, got \(String(describing: result))")
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            check(MockURLProtocol.requests(to: primary).isEmpty, "normal chat must not start after cancellation")
+            check(MockURLProtocol.requests(to: afm).isEmpty, "AFM must not start after cancellation")
+        }
+
+        // 16. preserveTraditionalCorrection with mocked pure conversion (no OpenCC)
+        await runTest("16 preserveTraditionalCorrection preserves original non-convertible characters") {
+            let toTraditional: (String) -> String? = { text in
+                text
+                    .replacingOccurrences(of: "我们", with: "我們")
+                    .replacingOccurrences(of: "公园", with: "公園")
+                    .replacingOccurrences(of: "骑车", with: "騎車")
+                    .replacingOccurrences(of: "后", with: "後")
+            }
+            check(
+                AFMAssistClient.preserveTraditionalCorrection(
+                    original: "我們去公園",
+                    candidate: "我们去公园",
+                    convert: toTraditional
+                ) == "我們去公園",
+                "simplified candidate converting to original should return exactly original"
+            )
+            check(
+                AFMAssistClient.preserveTraditionalCorrection(
+                    original: "今天七公園散步",
+                    candidate: "今天去公园散步",
+                    convert: toTraditional
+                ) == "今天去公園散步",
+                "corrected candidate should return converted correction"
+            )
+            check(
+                AFMAssistClient.preserveTraditionalCorrection(
+                    original: "皇后要其車",
+                    candidate: "皇后要骑车",
+                    convert: toTraditional
+                ) == "皇后要騎車",
+                "original 皇后 must be preserved while 骑车 is corrected to 騎車"
+            )
+            check(
+                AFMAssistClient.preserveTraditionalCorrection(
+                    original: "台北MacBook1",
+                    candidate: "台北MacBook2",
+                    convert: { _ in nil }
+                ) == nil,
+                "nil converter result for changed non-Han candidate should return nil"
+            )
+            check(
+                AFMAssistClient.preserveTraditionalCorrection(
+                    original: "我們去公園",
+                    candidate: "我们去",
+                    convert: { _ in "我們去" }
+                ) == nil,
+                "length mismatch after normalization should return nil"
+            )
+            check(
+                AFMAssistClient.preserveTraditionalCorrection(
+                    original: "我們去公園",
+                    candidate: "我们去公园",
+                    convert: { _ in nil }
+                ) == nil,
+                "nil converter should return nil for changed candidate"
+            )
+            check(
+                AFMAssistClient.preserveTraditionalCorrection(
+                    original: "我們去公園",
+                    candidate: "我們去公園",
+                    convert: { _ in nil }
+                ) == "我們去公園",
+                "nil converter should return unchanged candidate exactly"
+            )
+            check(
+                AFMAssistClient.preserveTraditionalCorrection(
+                    original: "我們去公園",
+                    candidate: "我們去公園散步",
+                    convert: { $0 }
+                ) == "我們去公園散步",
+                "already-traditional candidate with identical converter should return candidate unchanged even if length differs"
+            )
+        }
+
+        // 17. Verified metadata direct response with finish_reason length -> normal chat fallback
+        await runTest("17 direct finish_reason length falls back to normal chat") {
+            setCustomEndpoints(primary: primary, afm: afm)
+            let base = "http://spark-test.invalid:8000"
+            let metaURL = base + "/model_info"
+            let compURL = base + "/v1/completions"
+            MockURLProtocol.handler = { request in
+                let url = request.url?.absoluteString ?? ""
+                if url == metaURL {
+                    return metaReply()
+                }
+                if url == compURL {
+                    return directReply("匝道口", finishReason: "length")
+                }
+                if url == primary {
+                    return jsonReply("匝道口")
+                }
+                return failureResponse()
+            }
+            let result = await makeClient().deepContextCorrectSentence(sentence: "紮到口", precedingContext: "塞車 道路 交通")
+            check(result == "匝道口", "expected normal chat reply after length finish_reason, got \(String(describing: result))")
+            check(MockURLProtocol.requests(to: metaURL).count == 1, "model_info should be called once")
+            check(MockURLProtocol.requests(to: compURL).count == 1, "direct completions should be called once")
+            check(MockURLProtocol.requests(to: primary).count == 1, "normal primary chat should be called once")
+            check(MockURLProtocol.requests(to: afm).isEmpty, "AFM should not be called")
         }
 
         // Restore defaults for any subsequent use.

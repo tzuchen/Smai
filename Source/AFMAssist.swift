@@ -172,40 +172,6 @@ internal actor AFMRequestCoordinator {
     }
 }
 
-internal final class AFMDevLogger {
-    static let shared = AFMDevLogger()
-    private let logPath = "/Users/Shared/Smai-dev.log"
-    private let lock = NSLock()
-    private let dateFormatter: DateFormatter
-
-    private init() {
-        dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
-    }
-
-    func log(_ message: String) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let timestamp = dateFormatter.string(from: Date())
-        let line = "[\(timestamp)] \(message)\n"
-        if let data = line.data(using: .utf8) {
-            if FileManager.default.fileExists(atPath: logPath) {
-                if let fileHandle = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath)) {
-                    fileHandle.seekToEndOfFile()
-                    fileHandle.write(data)
-                    try? fileHandle.close()
-                }
-            } else {
-                try? data.write(to: URL(fileURLWithPath: logPath), options: .atomic)
-                chmod(logPath, 0o666)
-            }
-        }
-        NSLog("[AFM_DEV] %@", message)
-    }
-}
-
 internal final class AFMEndpointResolver: @unchecked Sendable {
     static let shared = AFMEndpointResolver()
     private let lock = NSLock()
@@ -614,9 +580,100 @@ internal struct AFMAssistClient: Sendable {
         isTerminal: Bool = false,
         isAiCli: Bool = false
     ) async -> String? {
-        return await withCorrectionFallback(primaryBudget: 5.0, fallbackBudget: 3.0, label: "DEEP-CONTEXT") { endpoint, isQwen, remaining in
+        return await withCorrectionFallback(primaryBudget: 2.5, fallbackBudget: 1.5, label: "DEEP-CONTEXT") { endpoint, isQwen, remaining in
             await performDeepContextCorrectSentenceWithEndpoint(sentence: sentence, precedingContext: precedingContext, endpoint: endpoint, isQwen: isQwen, isTerminal: isTerminal, isAiCli: isAiCli, requestTimeout: remaining)
         }
+    }
+
+    private static let directControlPrefix = "<" + "|"
+
+    internal static func preserveTraditionalCorrection(original: String, candidate: String, convert: (String) -> String?) -> String? {
+        if candidate == original {
+            return original
+        }
+        guard let normalized = convert(candidate) else {
+            return nil
+        }
+        if normalized == candidate {
+            return candidate
+        }
+        guard original.count == candidate.count, candidate.count == normalized.count else {
+            return nil
+        }
+        var result = ""
+        result.reserveCapacity(original.count)
+        for (originalChar, (candidateChar, normalizedChar)) in zip(original, zip(candidate, normalized)) {
+            result.append(candidateChar == originalChar ? originalChar : normalizedChar)
+        }
+        guard validateDirectCorrection(original: original, reply: result) else {
+            return nil
+        }
+        return result
+    }
+
+    internal static func validateDirectCorrection(original: String, reply: String) -> Bool {
+        guard original.count == reply.count, !reply.isEmpty,
+              !original.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              !reply.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              !reply.contains(directControlPrefix) else { return false }
+        func isHan(_ c: Character) -> Bool {
+            guard c.unicodeScalars.count == 1, let v = c.unicodeScalars.first?.value else { return false }
+            return (0x3400...0x4DBF).contains(v) || (0x4E00...0x9FFF).contains(v)
+                || (0xF900...0xFAFF).contains(v) || (0x20000...0x2FA1F).contains(v)
+                || (0x30000...0x323AF).contains(v)
+        }
+        return zip(original, reply).allSatisfy { o, r in o == r || (isHan(o) && isHan(r)) }
+    }
+
+    private func tryDirectGlimmerCompletion(endpoint: String, sysPrompt: String, userPrompt: String,
+                                             sentence: String, deadlineUptime: TimeInterval) async -> String? {
+        let prefix = Self.directControlPrefix
+        let reserved = [prefix, "<image>", "<video>"]
+        guard !Task.isCancelled, !reserved.contains(where: { sysPrompt.contains($0) || userPrompt.contains($0) }),
+              Self.validateDirectCorrection(original: sentence, reply: sentence),
+              let components = URLComponents(string: endpoint),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              components.path == "/v1/chat/completions", components.query == nil, components.fragment == nil,
+              components.user == nil, components.password == nil, let host = components.host, !host.isEmpty else { return nil }
+        func remaining() -> TimeInterval { deadlineUptime - ProcessInfo.processInfo.systemUptime }
+        var metaComponents = components; metaComponents.path = "/model_info"
+        guard let metaURL = metaComponents.url, remaining() > 0 else { return nil }
+        var metaRequest = URLRequest(url: metaURL)
+        metaRequest.httpMethod = "GET"; metaRequest.timeoutInterval = min(0.35, remaining())
+        guard metaRequest.timeoutInterval > 0 else { return nil }
+        do {
+            let (metaData, metaResponse) = try await session.data(for: metaRequest)
+            try Task.checkCancellation()
+            guard let http = metaResponse as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try JSONSerialization.jsonObject(with: metaData) as? [String: Any],
+                  json["model_type"] as? String == "muse_glimmer", json["reasoning_parser"] as? String == "muse",
+                  json["served_model_name"] as? String == "spark-vllm-docker",
+                  let modelPath = json["model_path"] as? String,
+                  modelPath.split(separator: "/").last?.lowercased() == "muse-glimmer-1.5-30b-nvfp4" else { return nil }
+            var compComponents = components; compComponents.path = "/v1/completions"
+            guard let compURL = compComponents.url, remaining() > 0 else { return nil }
+            func marker(_ name: String) -> String { prefix + name + "|>" }
+            let rawPrompt = marker("start") + "system" + marker("message") + sysPrompt + marker("eot")
+                + marker("start") + "user" + marker("message") + userPrompt + marker("eot")
+                + marker("start") + "assistant to=user" + marker("message")
+            var request = URLRequest(url: compURL)
+            request.httpMethod = "POST"; request.timeoutInterval = min(1.25, remaining())
+            guard request.timeoutInterval > 0 else { return nil }
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = ["model": "spark-vllm-docker", "prompt": rawPrompt,
+                "temperature": 0, "stream": false, "max_tokens": min(256, max(32, 4 * sentence.count + 8)),
+                "stop": [marker("eot"), marker("eom")]]
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            AFMDevLogger.shared.log("DEEP-CONTEXT DIRECT REQUEST")
+            let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = json["choices"] as? [[String: Any]], let first = choices.first,
+                  let text = first["text"] as? String, first["finish_reason"] as? String == "stop",
+                  Self.validateDirectCorrection(original: sentence, reply: text) else { return nil }
+            return text
+        } catch { return nil }
     }
 
     private func performDeepContextCorrectSentenceWithEndpoint(
@@ -629,6 +686,7 @@ internal struct AFMAssistClient: Sendable {
         requestTimeout: TimeInterval
     ) async -> String? {
         let startTime = Date()
+        let deadlineUptime = ProcessInfo.processInfo.systemUptime + requestTimeout
         do {
             try Task.checkCancellation()
 
@@ -642,25 +700,26 @@ internal struct AFMAssistClient: Sendable {
             request.timeoutInterval = requestTimeout
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-            let sysPrompt = """
-            你是繁體中文注音輸入法「深度語境與同音詞校正專家」。
-            使用者的輸入可能存在注音同音、近音選字錯誤，或者因單句缺少上下文而導致的誤判。
-            請仔細參考【前文脈絡】，理解整體對話或寫作主題（例如交通道路、軟體工程、生活日常、學術科技等），重新校正【當前句】。
-
-            校正規則：
-            1. 【結合前文主題】：根據前文脈絡辨識專門術語與常見詞（例如前文提到交通、塞車、道路時，「紮到/扎到/砸到」應校正為「匝道」）。
-            2. 【嚴格同音/近音替換】：使用者錯字皆來自注音輸入法選字偏差，替換字必須為同音字（同聲母韻母聲調）或近音字。嚴禁任意改換讀音無關的字詞。
-            3. 【只輸出當前句】：絕對不可輸出【前文脈絡】中的內容，僅輸出校正後的【當前句】。
-            4. 【格式規範】：直接輸出校正後的語句，嚴禁添加任何引號、前綴、說明或客套話。
-            5. 【禁止評註】：嚴禁輸出「無需校正」、「無須校正」、「不需校正」、「完全正確」、「是正確的用詞」等評註或說明文字；若【當前句】已完全正確，請原樣輸出【當前句】。
-            6. 【禁止思考與換行】：嚴禁輸出任何思考過程、分析、推理或 thinking 標籤；若【當前句】本身無換行，輸出亦必須為單行，嚴禁換行。
-            """
+            let sysPrompt = "你是台灣繁體中文注音校正器。參考前文語境，修正當前句中不合理的同音、近音或聲調選字（例如「高速公路」的「紮到」應為「匝道」，「地球有多元」應為「地球有多圓」）。正確的字與原意必須保留；不要改寫，不要重複前文。只輸出校正後的當前句，正確則原樣輸出，不加解釋。"
 
             let userPrompt: String
             if !precedingContext.isEmpty {
                 userPrompt = "【前文脈絡】：\(precedingContext)\n【當前句】：\(sentence)\n校正："
             } else {
                 userPrompt = "【當前句】：\(sentence)\n校正："
+            }
+
+            if isQwen {
+                if let direct = await tryDirectGlimmerCompletion(endpoint: endpoint, sysPrompt: sysPrompt,
+                    userPrompt: userPrompt, sentence: sentence, deadlineUptime: deadlineUptime) {
+                    try Task.checkCancellation()
+                    AFMDevLogger.shared.log("DEEP-CONTEXT DIRECT REPLY in \(Int(Date().timeIntervalSince(startTime) * 1000))ms")
+                    return direct
+                }
+                try Task.checkCancellation()
+                let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { return nil }
+                request.timeoutInterval = remaining
             }
 
             var body: [String: Any] = [
